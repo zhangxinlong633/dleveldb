@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { DLevelDB } from './kv.js';
 import { decodeKeyHeader, getHeader, parseJsonBody } from './rpc.js';
 import { DLevelDBError, type ScanOptions, type VnodeInfo } from './types.js';
+import { namespaceName, scopeKey, unscopeKey } from './namespace.js';
 
 export type BufferedRequest = IncomingMessage & { rawBody?: Buffer };
 
@@ -60,6 +61,14 @@ function requestKey(req: BufferedRequest, url: URL): string {
     url.searchParams.get('key') ||
     ''
   );
+}
+
+function requestNamespace(req: BufferedRequest): string {
+  try {
+    return namespaceName(getHeader(req.headers, 'x-dleveldb-namespace'));
+  } catch (err) {
+    throw new DLevelDBError('BAD_REQUEST', err instanceof Error ? err.message : 'namespace');
+  }
 }
 
 function requestVnode(req: BufferedRequest, url: URL): string {
@@ -145,7 +154,7 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
       return true;
     }
     if (pathname === '/kv/put' && method === 'POST') {
-      const key = requestKey(req, url);
+      const key = scopeKey(requestNamespace(req), requestKey(req, url));
       if (!key) {
         sendJson(res, 400, { error: 'missing x-dleveldb-key' });
         return true;
@@ -156,7 +165,7 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
       return true;
     }
     if (pathname === '/kv/failover-put' && method === 'POST') {
-      const key = requestKey(req, url);
+      const key = scopeKey(requestNamespace(req), requestKey(req, url));
       if (!key) {
         sendJson(res, 400, { error: 'missing x-dleveldb-key' });
         return true;
@@ -172,12 +181,12 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
         sendJson(res, 400, { error: 'missing key' });
         return true;
       }
-      await db.deleteWhilePrimaryDown(body.key, undefined, true);
+      await db.deleteWhilePrimaryDown(scopeKey(requestNamespace(req), body.key), undefined, true);
       sendJson(res, 200, { deleted: true });
       return true;
     }
     if ((pathname === '/kv/get' || pathname === '/kv/head') && method === 'GET') {
-      const key = url.searchParams.get('key') ?? '';
+      const key = scopeKey(requestNamespace(req), url.searchParams.get('key') ?? '');
       if (!key) {
         sendJson(res, 400, { error: 'missing key' });
         return true;
@@ -212,13 +221,22 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
         sendJson(res, 400, { error: 'missing key' });
         return true;
       }
-      const deleted = await db.delete(body.key);
+      const deleted = await db.delete(scopeKey(requestNamespace(req), body.key));
       sendJson(res, 200, { deleted });
       return true;
     }
     if (pathname === '/kv/scan' && method === 'POST') {
+      const ns = requestNamespace(req);
       const opts = parseJsonBody<ScanOptions>(await readBody(req));
-      sendJson(res, 200, await db.scan(opts));
+      const scanned = await db.scan({
+        ...opts,
+        prefix: scopeKey(ns, opts.prefix ?? ''),
+        startAfter: opts.startAfter ? scopeKey(ns, opts.startAfter) : undefined,
+      });
+      sendJson(res, 200, {
+        ...scanned,
+        objects: scanned.objects.map((item) => ({ ...item, key: unscopeKey(ns, item.key) })),
+      });
       return true;
     }
     if (pathname === '/put' && method === 'POST') {
