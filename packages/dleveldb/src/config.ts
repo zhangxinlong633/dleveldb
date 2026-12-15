@@ -65,6 +65,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
   const writeQuorum =
     overrides.writeQuorum ??
     (quorumRaw === undefined ? undefined : Math.max(1, Number(quorumRaw) || 1));
+  const readRaw = envFirst(env, 'DLEVELDB_READ_QUORUM');
+  const readQuorum =
+    overrides.readQuorum ?? (readRaw === undefined ? undefined : Math.max(1, Number(readRaw) || 1));
+  const strictRaw = envFirst(env, 'DLEVELDB_READ_QUORUM_STRICT');
+  const readQuorumStrict =
+    overrides.readQuorumStrict ??
+    (strictRaw === undefined ? false : ['1', 'true', 'yes', 'on'].includes(strictRaw.toLowerCase()));
+  const ttlRaw = envFirst(env, 'DLEVELDB_TOMBSTONE_TTL_MS');
+  const tombstoneTtlMs =
+    overrides.tombstoneTtlMs ?? (ttlRaw === undefined ? 86_400_000 : Number(ttlRaw));
+  const gcRaw = envFirst(env, 'DLEVELDB_TOMBSTONE_GC_INTERVAL_MS');
+  const tombstoneGcIntervalMs =
+    overrides.tombstoneGcIntervalMs ?? (gcRaw === undefined ? 60_000 : Number(gcRaw));
+  const leaseRaw = envFirst(env, 'DLEVELDB_FAILOVER_LEASE_MS');
+  const failoverLeaseMs =
+    overrides.failoverLeaseMs ?? (leaseRaw === undefined ? 5_000 : Number(leaseRaw));
 
   const syncRaw = envFirst(env, 'DLEVELDB_SYNC');
   const sync =
@@ -80,6 +96,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
     vnodeCount,
     replicas,
     writeQuorum,
+    readQuorum,
+    readQuorumStrict,
+    tombstoneTtlMs,
+    tombstoneGcIntervalMs,
+    failoverLeaseMs,
     sync,
     fsyncOnFlush: sync,
     stabilizeIntervalMs:

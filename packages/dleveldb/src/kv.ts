@@ -5,6 +5,16 @@ import { hashKey } from './hash.js';
 import { mergeScan } from './rpc.js';
 import { HttpTransport } from './rpc.js';
 import { openLocalShards, ReplicaStoreSet, sumStats, type LocalShard } from './shards.js';
+import { LeaseTable } from './lease.js';
+import {
+  compareVersion,
+  LevelStore,
+  nextMtime,
+  planReadRepair,
+  resolveQuorumRead,
+  tombstoneReplicated,
+  type QuorumSample,
+} from './store.js';
 import type {
   DLevelDBConfig,
   DLevelDBStats,
@@ -29,6 +39,8 @@ export class DLevelDB {
   private readonly replicas: ReplicaStoreSet;
   readonly usesLegacyLayout: boolean;
   private stabilizeTimer: ReturnType<typeof setInterval> | undefined;
+  private lastTombstoneGcMs = 0;
+  private readonly leases = new LeaseTable();
   private joining = false;
   private closed = false;
 
@@ -74,6 +86,8 @@ export class DLevelDB {
     db.stabilizeTimer = setInterval(() => {
       void db.ring.stabilize();
       void db.repairOnJoin();
+      void db.maybeGcTombstones();
+      db.leases.sweep();
     }, config.stabilizeIntervalMs);
     db.stabilizeTimer.unref();
     return db;
@@ -121,7 +135,7 @@ export class DLevelDB {
     if (!found) {
       return null;
     }
-    return { size: found.size, crc: found.crc, mtimeMs: found.mtimeMs };
+    return { size: found.size, crc: found.crc, mtimeMs: found.mtimeMs, epoch: found.epoch ?? 0 };
   }
 
   async delete(key: string): Promise<boolean> {
@@ -239,6 +253,7 @@ export class DLevelDB {
       configuredReplicas: this.config.replicas,
       effectiveReplicas: this.effectiveN(),
       writeQuorum: this.writeQuorum(),
+      readQuorum: this.readQuorum(),
     };
   }
 
@@ -261,6 +276,7 @@ export class DLevelDB {
       configuredReplicas: this.config.replicas,
       effectiveReplicas: this.effectiveN(),
       writeQuorum: this.writeQuorum(),
+      readQuorum: this.readQuorum(),
       usesLegacyLayout: this.usesLegacyLayout,
       repair: { implemented: true, note: REPAIR_NOTE },
     };
@@ -272,6 +288,10 @@ export class DLevelDB {
 
   writeQuorum(): number {
     return effectiveWriteQuorum(this.config.writeQuorum, this.effectiveN());
+  }
+
+  readQuorum(): number {
+    return effectiveWriteQuorum(this.config.readQuorum, this.effectiveN());
   }
 
   isSingleStoreFastPath(): boolean {
@@ -303,7 +323,10 @@ export class DLevelDB {
       throw new DLevelDBError('NOT_PRIMARY', `this node is not primary for ${key}`);
     }
     const shard = this.shardById.get(primary.id)!;
-    await shard.store.put(key, value);
+    const observed = await this.observeVersion(key, prefs);
+    const epoch = observed.epoch;
+    const mtimeMs = nextMtime(observed.mtimeMs);
+    await shard.store.put(key, value, mtimeMs, epoch);
     const n = this.effectiveN();
     const w = this.writeQuorum();
     if (n <= 1) {
@@ -312,7 +335,7 @@ export class DLevelDB {
     await shard.store.flush();
     const followers = prefs.slice(1, n);
     const results = await Promise.allSettled(
-      followers.map((vnode) => this.replicatePut(vnode, primary.id, key, value)),
+      followers.map((vnode) => this.replicatePut(vnode.address, primary.id, key, value, mtimeMs, epoch)),
     );
     const acks = 1 + results.filter((r) => r.status === 'fulfilled').length;
     if (acks < w) {
@@ -355,7 +378,13 @@ export class DLevelDB {
     if (!owner) {
       throw new DLevelDBError('PRIMARY_UNAVAILABLE', 'empty preference list');
     }
-    const results = await Promise.allSettled(live.map((vnode) => this.replicatePut(vnode, owner, key, value)));
+    await this.acquireFailoverLease(key, live);
+    const observed = await this.observeVersion(key, live);
+    const epoch = observed.epoch + 1;
+    const mtimeMs = nextMtime(observed.mtimeMs);
+    const results = await Promise.allSettled(
+      live.map((vnode) => this.replicatePut(vnode.address, owner, key, value, mtimeMs, epoch)),
+    );
     const acks = results.filter((result) => result.status === 'fulfilled').length;
     if (acks < w) {
       throw new DLevelDBError('QUORUM_FAILED', `write quorum ${w} not met while primary is down (acks=${acks})`);
@@ -368,7 +397,10 @@ export class DLevelDB {
       throw new DLevelDBError('NOT_PRIMARY', `this node is not primary for ${key}`);
     }
     const shard = this.shardById.get(primary.id)!;
-    const deleted = await shard.store.delete(key);
+    const observed = await this.observeVersion(key, prefs);
+    const epoch = observed.epoch;
+    const mtimeMs = nextMtime(observed.mtimeMs);
+    const deleted = await shard.store.delete(key, mtimeMs, epoch);
     const n = this.effectiveN();
     const w = this.writeQuorum();
     if (n <= 1) {
@@ -377,7 +409,7 @@ export class DLevelDB {
     await shard.store.flush();
     const followers = prefs.slice(1, n);
     const results = await Promise.allSettled(
-      followers.map((vnode) => this.replicateDelete(vnode, primary.id, key)),
+      followers.map((vnode) => this.replicateDelete(vnode.address, primary.id, key, mtimeMs, epoch)),
     );
     const acks = 1 + results.filter((r) => r.status === 'fulfilled').length;
     if (acks < w) {
@@ -413,7 +445,13 @@ export class DLevelDB {
     if (!owner) {
       throw new DLevelDBError('PRIMARY_UNAVAILABLE', 'empty preference list');
     }
-    const results = await Promise.allSettled(live.map((vnode) => this.replicateDelete(vnode, owner, key)));
+    await this.acquireFailoverLease(key, live);
+    const observed = await this.observeVersion(key, live);
+    const epoch = observed.epoch + 1;
+    const mtimeMs = nextMtime(observed.mtimeMs);
+    const results = await Promise.allSettled(
+      live.map((vnode) => this.replicateDelete(vnode.address, owner, key, mtimeMs, epoch)),
+    );
     const acks = results.filter((result) => result.status === 'fulfilled').length;
     if (acks < w) {
       throw new DLevelDBError('QUORUM_FAILED', `delete quorum ${w} not met while primary is down (acks=${acks})`);
@@ -421,21 +459,55 @@ export class DLevelDB {
     return true;
   }
 
-  async replicateLocalPut(ownerVnodeId: string, key: string, value: Buffer): Promise<void> {
+  async replicateLocalPut(
+    ownerVnodeId: string,
+    key: string,
+    value: Buffer,
+    mtimeMs = Date.now(),
+    epoch = 0,
+  ): Promise<void> {
     const store = await this.replicas.open(ownerVnodeId);
-    const existing = await store.get(key);
-    if (existing && existing.value.equals(value)) {
+    const existing = await store.inspect(key);
+    const incoming = { mtimeMs, epoch };
+    if (existing && compareVersion(incoming, existing) < 0) {
+      throw new DLevelDBError(
+        'STALE_EPOCH',
+        `rejected stale put epoch=${epoch} mtime=${mtimeMs} (have epoch=${existing.epoch ?? 0} mtime=${existing.mtimeMs})`,
+      );
+    }
+    if (
+      existing &&
+      compareVersion(incoming, existing) === 0 &&
+      !existing.deleted &&
+      existing.value.equals(value)
+    ) {
       return;
     }
-    await store.put(key, value);
+    await store.put(key, value, mtimeMs, epoch);
     if (this.effectiveN() > 1) {
       await store.flush();
     }
   }
 
-  async replicateLocalDelete(ownerVnodeId: string, key: string): Promise<boolean> {
+  async replicateLocalDelete(
+    ownerVnodeId: string,
+    key: string,
+    mtimeMs = Date.now(),
+    epoch = 0,
+  ): Promise<boolean> {
     const store = await this.replicas.open(ownerVnodeId);
-    const deleted = await store.delete(key);
+    const existing = await store.inspect(key);
+    const incoming = { mtimeMs, epoch };
+    if (existing && compareVersion(incoming, existing) < 0) {
+      throw new DLevelDBError(
+        'STALE_EPOCH',
+        `rejected stale delete epoch=${epoch} mtime=${mtimeMs} (have epoch=${existing.epoch ?? 0} mtime=${existing.mtimeMs})`,
+      );
+    }
+    if (existing?.deleted && compareVersion(incoming, existing) === 0) {
+      return false;
+    }
+    const deleted = await store.delete(key, mtimeMs, epoch);
     if (this.effectiveN() > 1) {
       await store.flush();
     }
@@ -468,38 +540,34 @@ export class DLevelDB {
     return store ? store.head(key) : null;
   }
 
-  async localAnyGet(key: string): Promise<KVValue | null> {
+  /** 含墓碑；按 mtime 取本地最新版本。 */
+  async localAnyInspect(key: string): Promise<KVValue | null> {
+    const records: Array<KVValue | null> = [];
     for (const shard of this.shards) {
-      const found = await shard.store.get(key);
-      if (found) {
-        return found;
-      }
+      records.push(await shard.store.inspect(key));
     }
     await this.replicas.discover();
     for (const id of this.replicas.ids()) {
-      const found = await this.localReplicaGet(key, id);
-      if (found) {
-        return found;
-      }
+      const store = await this.replicas.get(id);
+      records.push(store ? await store.inspect(key) : null);
     }
-    return null;
+    return LevelStore.pickNewest(records);
+  }
+
+  async localAnyGet(key: string): Promise<KVValue | null> {
+    const best = await this.localAnyInspect(key);
+    if (!best || best.deleted) {
+      return null;
+    }
+    return best;
   }
 
   async localAnyHead(key: string): Promise<KVMeta | null> {
-    for (const shard of this.shards) {
-      const meta = await shard.store.head(key);
-      if (meta) {
-        return meta;
-      }
+    const best = await this.localAnyGet(key);
+    if (!best) {
+      return null;
     }
-    await this.replicas.discover();
-    for (const id of this.replicas.ids()) {
-      const meta = await this.localReplicaHead(key, id);
-      if (meta) {
-        return meta;
-      }
-    }
-    return null;
+    return { size: best.size, crc: best.crc, mtimeMs: best.mtimeMs, epoch: best.epoch ?? 0, deleted: false };
   }
 
   ownsPrimary(vnodeId: string): boolean {
@@ -507,70 +575,321 @@ export class DLevelDB {
   }
 
   private async readValue(key: string, headOnly: boolean): Promise<KVValue | null> {
-    // Look at every local primary shard and replica store first. After the
-    // original primary is evicted, this node may have been promoted, but the
-    // bytes still live under data/replicas/{old-owner}/, not the new shard.
-    if (headOnly) {
-      const meta = await this.localAnyHead(key);
-      if (meta) {
-        return { ...meta, value: Buffer.alloc(0) };
+    const prefs = this.prefs(key);
+    if (prefs.length === 0) {
+      const local = await this.localAnyInspect(key);
+      const winner = resolveQuorumRead(
+        [{ ok: true, address: this.config.advertiseAddr, record: local }],
+        1,
+      );
+      if (!winner?.record || winner.record.deleted) {
+        return null;
       }
-    } else {
-      const found = await this.localAnyGet(key);
-      if (found) {
-        return found;
-      }
+      return headOnly ? { ...winner.record, value: Buffer.alloc(0) } : winner.record;
     }
-
-    const tried = new Set<string>([this.config.advertiseAddr]);
+    const samples: QuorumSample[] = [];
     const seen = new Set<string>();
-    const candidates: VnodeInfo[] = [];
-    for (const vnode of [...this.prefs(key), ...this.ring.sortedKnown()]) {
+    for (const vnode of prefs) {
       if (seen.has(vnode.address)) {
         continue;
       }
       seen.add(vnode.address);
-      candidates.push(vnode);
+      if (this.isLocal(vnode.address)) {
+        samples.push({ ok: true, address: vnode.address, record: await this.localAnyInspect(key) });
+        continue;
+      }
+      try {
+        const remote = await this.transport.proxyInspectAny(vnode.address, key);
+        samples.push({
+          ok: true,
+          address: vnode.address,
+          record: remote ? { ...remote, value: Buffer.alloc(0) } : null,
+        });
+      } catch {
+        samples.push({ ok: false, address: vnode.address, record: null });
+      }
     }
+    const winner = resolveQuorumRead(samples, this.readQuorum(), this.config.readQuorumStrict === true);
+    if (!winner?.record) {
+      return null;
+    }
+    void this.repairStaleReplicas(key, winner.record, samples);
+    if (headOnly) {
+      return { ...winner.record, value: Buffer.alloc(0) };
+    }
+    if (!winner.address || this.isLocal(winner.address) || winner.record.size === 0) {
+      return winner.record;
+    }
+    const full = await this.transport.proxyGetAny(winner.address, key);
+    if (!full || compareVersion(full, winner.record) < 0) {
+      return null;
+    }
+    return full;
+  }
 
-    for (const vnode of candidates) {
+  /**
+   * 读修复：把最新版本顺手推给更旧的存活副本。
+   * 后台失败不影响本次读结果。
+   */
+  private async repairStaleReplicas(
+    key: string,
+    newest: KVValue,
+    samples: QuorumSample[],
+  ): Promise<void> {
+    const targets = planReadRepair(newest, samples);
+    if (targets.length === 0) {
+      return;
+    }
+    const owner = this.prefs(key)[0]?.id;
+    if (!owner) {
+      return;
+    }
+    for (const target of targets) {
+      try {
+        if (this.isLocal(target.address)) {
+          const store = await this.localStoreHolding(key, target.record);
+          if (!store) {
+            continue;
+          }
+          if (newest.deleted) {
+            await store.delete(key, newest.mtimeMs, newest.epoch ?? 0);
+          } else {
+            await store.put(key, newest.value, newest.mtimeMs, newest.epoch ?? 0);
+          }
+          continue;
+        }
+        if (newest.deleted) {
+          await this.replicateDelete(target.address, owner, key, newest.mtimeMs, newest.epoch ?? 0);
+        } else {
+          await this.replicatePut(
+            target.address,
+            owner,
+            key,
+            newest.value,
+            newest.mtimeMs,
+            newest.epoch ?? 0,
+          );
+        }
+      } catch {
+        // Another read or repair pass will retry.
+      }
+    }
+  }
+
+  /** 本地哪份 store 存着这份较旧的记录（主分片或副本）。 */
+  private async localStoreHolding(
+    key: string,
+    stale: KVValue,
+  ): Promise<LevelStore | undefined> {
+    for (const shard of this.shards) {
+      const rec = await shard.store.inspect(key);
+      if (rec && compareVersion(rec, stale) === 0) {
+        return shard.store;
+      }
+    }
+    await this.replicas.discover();
+    for (const store of this.replicas.all()) {
+      const rec = await store.inspect(key);
+      if (rec && compareVersion(rec, stale) === 0) {
+        return store;
+      }
+    }
+    return undefined;
+  }
+
+  private async maybeGcTombstones(): Promise<void> {
+    const interval = this.config.tombstoneGcIntervalMs;
+    if (!interval || interval < 0) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastTombstoneGcMs < interval) {
+      return;
+    }
+    this.lastTombstoneGcMs = now;
+    try {
+      await this.gcTombstones(now);
+    } catch {
+      // GC is best-effort; the next interval retries.
+    }
+  }
+
+  /**
+   * 丢掉早于 TTL、且偏好列表上已有法定人数确认删除的墓碑。
+   */
+  async gcTombstones(now = Date.now()): Promise<number> {
+    const ttl = this.config.tombstoneTtlMs;
+    if (!ttl || ttl < 0) {
+      return 0;
+    }
+    const cutoff = now - ttl;
+    const quorum = this.readQuorum();
+    let removed = 0;
+    const stores = await this.localStores();
+    for (const store of stores) {
+      let startAfter: string | undefined;
+      for (;;) {
+        const page = await store.list({ includeDeleted: true, maxKeys: 1000, startAfter });
+        for (const entry of page.objects) {
+          if (!entry.deleted || entry.mtimeMs >= cutoff) {
+            continue;
+          }
+          const samples = await this.versionSamples(entry.key);
+          if (!tombstoneReplicated(entry, samples, quorum)) {
+            continue;
+          }
+          for (const target of stores) {
+            const rec = await target.inspect(entry.key);
+            if (rec && compareVersion(rec, entry) <= 0 && (await target.purge(entry.key))) {
+              removed += 1;
+            }
+          }
+        }
+        if (!page.truncated || page.objects.length === 0) {
+          break;
+        }
+        startAfter = page.objects[page.objects.length - 1]?.key;
+        if (!startAfter) {
+          break;
+        }
+      }
+    }
+    return removed;
+  }
+
+  private async localStores(): Promise<LevelStore[]> {
+    await this.replicas.discover();
+    return [...this.shards.map((shard) => shard.store), ...this.replicas.all()];
+  }
+
+  private async versionSamples(
+    key: string,
+  ): Promise<Array<{ mtimeMs: number; epoch?: number; deleted?: boolean } | null>> {
+    const samples: Array<{ mtimeMs: number; epoch?: number; deleted?: boolean } | null> = [];
+    const seen = new Set<string>();
+    for (const vnode of this.prefs(key)) {
+      if (seen.has(vnode.address)) {
+        continue;
+      }
+      seen.add(vnode.address);
+      if (this.isLocal(vnode.address)) {
+        const local = await this.localAnyInspect(key);
+        samples.push(local);
+        continue;
+      }
+      try {
+        samples.push(await this.transport.proxyInspectAny(vnode.address, key));
+      } catch {
+        // Unreachable peers do not confirm the delete.
+      }
+    }
+    return samples;
+  }
+
+  /** 在偏好列表上观察当前 fence（含墓碑）。 */
+  private async observeVersion(
+    key: string,
+    peers: VnodeInfo[],
+  ): Promise<{ epoch: number; mtimeMs: number }> {
+    let best = { epoch: 0, mtimeMs: 0 };
+    const local = await this.localAnyInspect(key);
+    if (local) {
+      best = { epoch: local.epoch ?? 0, mtimeMs: local.mtimeMs };
+    }
+    const tried = new Set<string>([this.config.advertiseAddr]);
+    for (const vnode of peers) {
       if (tried.has(vnode.address)) {
         continue;
       }
       tried.add(vnode.address);
       try {
-        if (headOnly) {
-          const meta = await this.transport.proxyHeadAny(vnode.address, key);
-          if (meta) {
-            return { ...meta, value: Buffer.alloc(0) };
-          }
-          continue;
-        }
-        const found = await this.transport.proxyGetAny(vnode.address, key);
-        if (found) {
-          return found;
+        const remote = await this.transport.proxyInspectAny(vnode.address, key);
+        if (remote && compareVersion(remote, best) > 0) {
+          best = { epoch: remote.epoch ?? 0, mtimeMs: remote.mtimeMs };
         }
       } catch {
         continue;
       }
     }
-    return null;
+    return best;
   }
 
-  private async replicatePut(vnode: VnodeInfo, ownerVnodeId: string, key: string, value: Buffer): Promise<void> {
-    if (this.isLocal(vnode.address)) {
-      await this.replicateLocalPut(ownerVnodeId, key, value);
-      return;
+  /**
+   * 取 failover 租约：协调器要拿到存活的偏好节点多数同意。
+   * 有人已持有且未过期就抛 NOT_PRIMARY。
+   */
+  private async acquireFailoverLease(key: string, live: VnodeInfo[]): Promise<void> {
+    const ttl = this.config.failoverLeaseMs ?? 5000;
+    const quorum = this.writeQuorum();
+    const holder = this.config.advertiseAddr;
+    const token = `${holder}#${Date.now()}#${Math.random().toString(36).slice(2, 10)}`;
+    const now = Date.now();
+    const local = this.leases.grant(key, holder, ttl, token, now);
+    if (!local.granted) {
+      throw new DLevelDBError(
+        'NOT_PRIMARY',
+        `failover lease held by ${local.lease.holder} until ${local.lease.expiresAt}`,
+      );
     }
-    await this.transport.replicatePut(vnode.address, ownerVnodeId, key, value);
+    let grants = 1;
+    for (const vnode of live) {
+      if (this.isLocal(vnode.address)) {
+        continue;
+      }
+      try {
+        const ok = await this.transport.proxyLeaseGrant(vnode.address, key, holder, ttl, token);
+        if (ok) {
+          grants += 1;
+        }
+      } catch {
+        // Unreachable peers do not vote.
+      }
+    }
+    if (grants < quorum) {
+      this.leases.release(key, holder);
+      throw new DLevelDBError(
+        'QUORUM_FAILED',
+        `failover lease ${quorum} not met (grants=${grants})`,
+      );
+    }
   }
 
-  private async replicateDelete(vnode: VnodeInfo, ownerVnodeId: string, key: string): Promise<void> {
-    if (this.isLocal(vnode.address)) {
-      await this.replicateLocalDelete(ownerVnodeId, key);
+  /** 处理其他节点发来的租约请求。 */
+  grantFailoverLease(key: string, holder: string, durationMs: number, token: string): boolean {
+    return this.leases.grant(key, holder, durationMs, token).granted;
+  }
+
+  releaseFailoverLease(key: string, holder: string): void {
+    this.leases.release(key, holder);
+  }
+
+  private async replicatePut(
+    address: string,
+    ownerVnodeId: string,
+    key: string,
+    value: Buffer,
+    mtimeMs: number,
+    epoch: number,
+  ): Promise<void> {
+    if (this.isLocal(address)) {
+      await this.replicateLocalPut(ownerVnodeId, key, value, mtimeMs, epoch);
       return;
     }
-    await this.transport.replicateDelete(vnode.address, ownerVnodeId, key);
+    await this.transport.replicatePut(address, ownerVnodeId, key, value, mtimeMs, epoch);
+  }
+
+  private async replicateDelete(
+    address: string,
+    ownerVnodeId: string,
+    key: string,
+    mtimeMs: number,
+    epoch: number,
+  ): Promise<void> {
+    if (this.isLocal(address)) {
+      await this.replicateLocalDelete(ownerVnodeId, key, mtimeMs, epoch);
+      return;
+    }
+    await this.transport.replicateDelete(address, ownerVnodeId, key, mtimeMs, epoch);
   }
 
   private prefs(key: string): VnodeInfo[] {
@@ -644,9 +963,12 @@ export class DLevelDB {
   }
 
   private async repairFrom(addr: string, vnodeIds: string[]): Promise<void> {
+    const scanOpts = { maxKeys: 10_000, includeDeleted: true };
     const pages = [
-      await this.transport.proxyScan(addr, { maxKeys: 10_000 }),
-      vnodeIds.length > 0 ? await this.transport.proxyScanReplica(addr, vnodeIds, { maxKeys: 10_000 }) : { objects: [], truncated: false },
+      await this.transport.proxyScan(addr, scanOpts),
+      vnodeIds.length > 0
+        ? await this.transport.proxyScanReplica(addr, vnodeIds, scanOpts)
+        : { objects: [], truncated: false },
     ];
     for (const page of pages) {
       for (const entry of page.objects) {
@@ -655,21 +977,40 @@ export class DLevelDB {
         if (!owner || !prefs.some((vnode) => this.isLocal(vnode.address))) {
           continue;
         }
+        const local = await this.localAnyInspect(entry.key);
+        if (local && compareVersion(local, entry) >= 0) {
+          continue;
+        }
+        const entryEpoch = entry.epoch ?? 0;
+        if (entry.deleted) {
+          if (this.ownsPrimary(owner.id)) {
+            const shard = this.shardById.get(owner.id);
+            if (shard) {
+              await shard.store.delete(entry.key, entry.mtimeMs, entryEpoch);
+            }
+          } else {
+            await this.replicateLocalDelete(owner.id, entry.key, entry.mtimeMs, entryEpoch);
+          }
+          continue;
+        }
         const remote = await this.transport.proxyGetAny(addr, entry.key);
         if (!remote) {
           continue;
         }
-        const local = await this.localAnyGet(entry.key);
-        if (local && local.mtimeMs >= remote.mtimeMs) {
+        const remoteVer = {
+          mtimeMs: remote.mtimeMs || entry.mtimeMs,
+          epoch: remote.epoch ?? entryEpoch,
+        };
+        if (local && compareVersion(local, remoteVer) >= 0) {
           continue;
         }
         if (this.ownsPrimary(owner.id)) {
           const shard = this.shardById.get(owner.id);
           if (shard) {
-            await shard.store.put(entry.key, remote.value, remote.mtimeMs);
+            await shard.store.put(entry.key, remote.value, remoteVer.mtimeMs, remoteVer.epoch);
           }
         } else {
-          await this.replicateLocalPut(owner.id, entry.key, remote.value);
+          await this.replicateLocalPut(owner.id, entry.key, remote.value, remoteVer.mtimeMs, remoteVer.epoch);
         }
       }
     }

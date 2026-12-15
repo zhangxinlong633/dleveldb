@@ -23,7 +23,18 @@ export { dispatchRpc, createDLevelDBServer, listenDLevelDB, rpcSuffix } from './
 export type { BufferedRequest } from './server.js';
 export { HttpTransport } from './rpc.js';
 export { legacyLayoutExists, shouldUseLegacyLayout, shardDataDir, replicaDataDir } from './shards.js';
-export { isLevelDbDir, LevelStore } from './store.js';
+export {
+  compareVersion,
+  isLevelDbDir,
+  LevelStore,
+  nextMtime,
+  planReadRepair,
+  resolveQuorumRead,
+  tombstoneReplicated,
+} from './store.js';
+export type { QuorumSample, ReadRepairTarget } from './store.js';
+export { LeaseTable } from './lease.js';
+export type { GrantResult, Lease } from './lease.js';
 export { DLevelDBError } from './types.js';
 export type {
   ChordTransport,

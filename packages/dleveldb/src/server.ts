@@ -31,7 +31,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 function sendError(res: ServerResponse, err: unknown): void {
   if (err instanceof DLevelDBError) {
     const status =
-      err.code === 'NOT_PRIMARY'
+      err.code === 'NOT_PRIMARY' || err.code === 'STALE_EPOCH'
         ? 409
         : err.code === 'QUORUM_FAILED' || err.code === 'PRIMARY_UNAVAILABLE'
           ? 503
@@ -45,13 +45,24 @@ function sendError(res: ServerResponse, err: unknown): void {
   sendJson(res, 500, { error: message });
 }
 
-function metaHeaders(res: ServerResponse, meta: { size: number; crc: number; mtimeMs: number }): void {
+function metaHeaders(
+  res: ServerResponse,
+  meta: { size: number; crc: number; mtimeMs: number; epoch?: number; deleted?: boolean },
+): void {
   res.setHeader('x-dleveldb-size', String(meta.size));
   res.setHeader('x-dleveldb-crc', String(meta.crc));
   res.setHeader('x-dleveldb-mtime', String(meta.mtimeMs));
+  res.setHeader('x-dleveldb-epoch', String(meta.epoch ?? 0));
+  if (meta.deleted) {
+    res.setHeader('x-dleveldb-deleted', '1');
+  }
   res.setHeader('x-s3dfs-size', String(meta.size));
   res.setHeader('x-s3dfs-crc', String(meta.crc));
   res.setHeader('x-s3dfs-mtime', String(meta.mtimeMs));
+  res.setHeader('x-s3dfs-epoch', String(meta.epoch ?? 0));
+  if (meta.deleted) {
+    res.setHeader('x-s3dfs-deleted', '1');
+  }
 }
 
 function requestKey(req: BufferedRequest, url: URL): string {
@@ -185,6 +196,37 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
       sendJson(res, 200, { deleted: true });
       return true;
     }
+    if (pathname === '/kv/lease-grant' && method === 'POST') {
+      const body = parseJsonBody<{
+        key?: string;
+        holder?: string;
+        durationMs?: number;
+        token?: string;
+      }>(await readBody(req));
+      if (!body.key || !body.holder || !body.token) {
+        sendJson(res, 400, { error: 'missing key, holder or token' });
+        return true;
+      }
+      const duration = Number(body.durationMs);
+      const granted = db.grantFailoverLease(
+        body.key,
+        body.holder,
+        Number.isFinite(duration) ? duration : 5000,
+        body.token,
+      );
+      sendJson(res, 200, { granted });
+      return true;
+    }
+    if (pathname === '/kv/lease-release' && method === 'POST') {
+      const body = parseJsonBody<{ key?: string; holder?: string }>(await readBody(req));
+      if (!body.key || !body.holder) {
+        sendJson(res, 400, { error: 'missing key or holder' });
+        return true;
+      }
+      db.releaseFailoverLease(body.key, body.holder);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
     if ((pathname === '/kv/get' || pathname === '/kv/head') && method === 'GET') {
       const key = scopeKey(requestNamespace(req), url.searchParams.get('key') ?? '');
       if (!key) {
@@ -263,7 +305,19 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
         return true;
       }
       const value = await readBody(req);
-      await db.replicateLocalPut(vnodeId, key, value);
+      const mtimeHeader =
+        getHeader(req.headers, 'x-dleveldb-mtime') ?? getHeader(req.headers, 'x-s3dfs-mtime');
+      const epochHeader =
+        getHeader(req.headers, 'x-dleveldb-epoch') ?? getHeader(req.headers, 'x-s3dfs-epoch');
+      const mtimeMs = mtimeHeader ? Number(mtimeHeader) : Date.now();
+      const epoch = epochHeader ? Number(epochHeader) : 0;
+      await db.replicateLocalPut(
+        vnodeId,
+        key,
+        value,
+        Number.isFinite(mtimeMs) ? mtimeMs : Date.now(),
+        Number.isFinite(epoch) ? epoch : 0,
+      );
       sendJson(res, 200, { ok: true });
       return true;
     }
@@ -278,13 +332,35 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
       return true;
     }
     if (pathname === '/replicate-delete' && method === 'POST') {
-      const body = parseJsonBody<{ key?: string; vnode?: string }>(await readBody(req));
+      const body = parseJsonBody<{ key?: string; vnode?: string; mtimeMs?: number; epoch?: number }>(
+        await readBody(req),
+      );
       if (!body.key || !body.vnode) {
         sendJson(res, 400, { error: 'missing key or vnode' });
         return true;
       }
-      const deleted = await db.replicateLocalDelete(body.vnode, body.key);
+      const mtimeMs =
+        typeof body.mtimeMs === 'number' && Number.isFinite(body.mtimeMs) ? body.mtimeMs : Date.now();
+      const epoch = typeof body.epoch === 'number' && Number.isFinite(body.epoch) ? body.epoch : 0;
+      const deleted = await db.replicateLocalDelete(body.vnode, body.key, mtimeMs, epoch);
       sendJson(res, 200, { deleted });
+      return true;
+    }
+    if (pathname === '/inspect-any' && method === 'GET') {
+      const key = url.searchParams.get('key') ?? '';
+      if (!key) {
+        sendJson(res, 400, { error: 'missing key' });
+        return true;
+      }
+      const found = await db.localAnyInspect(key);
+      if (!found) {
+        res.statusCode = 404;
+        res.end();
+        return true;
+      }
+      metaHeaders(res, found);
+      res.statusCode = 200;
+      res.end();
       return true;
     }
     if ((pathname === '/get-any' || pathname === '/head-any') && method === 'GET') {

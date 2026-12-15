@@ -13,6 +13,13 @@ export interface KVMeta {
   size: number;
   crc: number;
   mtimeMs: number;
+  /**
+   * 写世代。failover 写会 +1；复制/repair 拒绝更低 epoch，
+   * 防止旧 primary 恢复后用更高 wall-clock 盖掉新值。
+   */
+  epoch?: number;
+  /** 墓碑：键已删，但仍参与版本比较，防止 repair 把旧值复活。 */
+  deleted?: boolean;
 }
 
 export interface KVValue extends KVMeta {
@@ -27,6 +34,8 @@ export interface ScanOptions {
   prefix?: string;
   startAfter?: string;
   maxKeys?: number;
+  /** 默认 false；repair 需要 true 才能看到墓碑。 */
+  includeDeleted?: boolean;
 }
 
 export interface ScanResult {
@@ -42,6 +51,19 @@ export interface DLevelDBConfig {
   vnodeCount: number;
   replicas: number;
   writeQuorum?: number;
+  /** 未设置时与写法定人数相同，取有效副本数的多数。 */
+  readQuorum?: number;
+  /**
+   * 读应答不足法定人数时是否报错。默认 false：退化为「应答里取最新」，
+   * 保住可用性；设 true 则强制强一致读。
+   */
+  readQuorumStrict?: boolean;
+  /** failover 协调器租约时长，默认 5 秒。 */
+  failoverLeaseMs?: number;
+  /** 墓碑保留时间。默认 24 小时；小于 0 表示不回收。 */
+  tombstoneTtlMs?: number;
+  /** 墓碑回收扫描间隔。默认 60 秒。 */
+  tombstoneGcIntervalMs?: number;
   /** 写入是否同步落盘，默认 true。 */
   sync?: boolean;
   /** @deprecated 标准品不再使用 packed block，保留仅为兼容旧调用方。 */
@@ -59,7 +81,8 @@ export type DLevelDBErrorCode =
   | 'QUORUM_FAILED'
   | 'TIMEOUT'
   | 'BAD_REQUEST'
-  | 'NOT_PRIMARY';
+  | 'NOT_PRIMARY'
+  | 'STALE_EPOCH';
 
 export class DLevelDBError extends Error {
   readonly code: DLevelDBErrorCode;
@@ -90,6 +113,7 @@ export interface DLevelDBStats {
   configuredReplicas: number;
   effectiveReplicas: number;
   writeQuorum: number;
+  readQuorum: number;
 }
 
 export interface DLevelDBStatus {
@@ -110,6 +134,7 @@ export interface DLevelDBStatus {
   configuredReplicas: number;
   effectiveReplicas: number;
   writeQuorum: number;
+  readQuorum: number;
   usesLegacyLayout: boolean;
   repair: {
     implemented: boolean;

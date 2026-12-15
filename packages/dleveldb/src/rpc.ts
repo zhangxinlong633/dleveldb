@@ -9,7 +9,7 @@ function header(headers: Headers, name: string): string | undefined {
   return headers.get(name) ?? undefined;
 }
 
-function metaHeader(headers: Headers, field: 'size' | 'crc' | 'mtime'): string | undefined {
+function metaHeader(headers: Headers, field: 'size' | 'crc' | 'mtime' | 'epoch' | 'deleted'): string | undefined {
   return header(headers, `x-dleveldb-${field}`) ?? header(headers, `x-s3dfs-${field}`);
 }
 
@@ -71,6 +71,10 @@ export class HttpTransport implements ChordTransport {
         const msg = await readError(res);
         if (res.status === 503) {
           throw new DLevelDBError('PRIMARY_UNAVAILABLE', msg);
+        }
+        if (res.status === 409) {
+          const stale = /stale/i.test(msg) || /epoch/i.test(msg);
+          throw new DLevelDBError(stale ? 'STALE_EPOCH' : 'NOT_PRIMARY', msg);
         }
         throw new DLevelDBError('BAD_REQUEST', `rpc ${method} ${path} -> ${res.status}: ${msg}`);
       }
@@ -150,8 +154,48 @@ export class HttpTransport implements ChordTransport {
     await this.json(address, '/_dleveldb/kv/failover-delete', { method: 'POST', body: { key } });
   }
 
-  async replicatePut(address: string, ownerVnodeId: string, key: string, value: Buffer): Promise<void> {
-    await this.sendBytes(address, '/_dleveldb/replicate', key, value, { 'x-dleveldb-vnode': ownerVnodeId, 'x-s3dfs-vnode': ownerVnodeId });
+  async proxyLeaseGrant(
+    address: string,
+    key: string,
+    holder: string,
+    durationMs: number,
+    token: string,
+  ): Promise<boolean> {
+    const body = await this.json<{ granted?: boolean }>(address, '/_dleveldb/kv/lease-grant', {
+      method: 'POST',
+      body: { key, holder, durationMs, token },
+    });
+    return body.granted === true;
+  }
+
+  async proxyLeaseRelease(address: string, key: string, holder: string): Promise<void> {
+    await this.json(address, '/_dleveldb/kv/lease-release', {
+      method: 'POST',
+      body: { key, holder },
+    });
+  }
+
+  async replicatePut(
+    address: string,
+    ownerVnodeId: string,
+    key: string,
+    value: Buffer,
+    mtimeMs?: number,
+    epoch?: number,
+  ): Promise<void> {
+    const headers: Record<string, string> = {
+      'x-dleveldb-vnode': ownerVnodeId,
+      'x-s3dfs-vnode': ownerVnodeId,
+    };
+    if (mtimeMs !== undefined) {
+      headers['x-dleveldb-mtime'] = String(mtimeMs);
+      headers['x-s3dfs-mtime'] = String(mtimeMs);
+    }
+    if (epoch !== undefined) {
+      headers['x-dleveldb-epoch'] = String(epoch);
+      headers['x-s3dfs-epoch'] = String(epoch);
+    }
+    await this.sendBytes(address, '/_dleveldb/replicate', key, value, headers);
   }
 
   async proxyDelete(address: string, key: string): Promise<boolean> {
@@ -162,11 +206,21 @@ export class HttpTransport implements ChordTransport {
     return !!body.deleted;
   }
 
-  async replicateDelete(address: string, ownerVnodeId: string, key: string): Promise<void> {
+  async replicateDelete(
+    address: string,
+    ownerVnodeId: string,
+    key: string,
+    mtimeMs?: number,
+    epoch?: number,
+  ): Promise<void> {
     await this.json(address, '/_dleveldb/replicate-delete', {
       method: 'POST',
-      body: { key, vnode: ownerVnodeId },
+      body: { key, vnode: ownerVnodeId, mtimeMs, epoch },
     });
+  }
+
+  async proxyInspectAny(address: string, key: string): Promise<Omit<KVValue, 'value'> | null> {
+    return this.recvHead(address, '/_dleveldb/inspect-any', key, '', true);
   }
 
   async proxyGet(address: string, key: string, vnodeId: string): Promise<KVValue | null> {
@@ -185,7 +239,13 @@ export class HttpTransport implements ChordTransport {
     return this.recvHead(address, '/_dleveldb/head', key, vnodeId);
   }
 
-  private async recvHead(address: string, path: string, key: string, vnodeId: string): Promise<Omit<KVValue, 'value'> | null> {
+  private async recvHead(
+    address: string,
+    path: string,
+    key: string,
+    vnodeId: string,
+    allowDeleted = false,
+  ): Promise<Omit<KVValue, 'value'> | null> {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.timeoutMs);
     const query: Record<string, string> = { key };
@@ -204,10 +264,16 @@ export class HttpTransport implements ChordTransport {
         const msg = await readError(res);
         throw new DLevelDBError('PRIMARY_UNAVAILABLE', msg);
       }
+      const deleted = metaHeader(res.headers, 'deleted') === '1';
+      if (deleted && !allowDeleted) {
+        return null;
+      }
       return {
         size: Number(metaHeader(res.headers, 'size') ?? 0),
         crc: Number(metaHeader(res.headers, 'crc') ?? 0),
         mtimeMs: Number(metaHeader(res.headers, 'mtime') ?? 0),
+        epoch: Number(metaHeader(res.headers, 'epoch') ?? 0),
+        deleted: deleted || undefined,
       };
     } catch (err) {
       if (err instanceof DLevelDBError) {
@@ -260,7 +326,8 @@ export class HttpTransport implements ChordTransport {
           throw new DLevelDBError('QUORUM_FAILED', msg);
         }
         if (res.status === 409) {
-          throw new DLevelDBError('NOT_PRIMARY', msg);
+          const stale = /stale/i.test(msg) || /epoch/i.test(msg);
+          throw new DLevelDBError(stale ? 'STALE_EPOCH' : 'NOT_PRIMARY', msg);
         }
         throw new DLevelDBError('PRIMARY_UNAVAILABLE', `put failed ${path} @ ${address}: ${msg}`);
       }
@@ -295,6 +362,7 @@ export class HttpTransport implements ChordTransport {
         size: Number(metaHeader(res.headers, 'size') ?? buf.length),
         crc: Number(metaHeader(res.headers, 'crc') ?? 0),
         mtimeMs: Number(metaHeader(res.headers, 'mtime') ?? 0),
+        epoch: Number(metaHeader(res.headers, 'epoch') ?? 0),
       };
     } catch (err) {
       if (err instanceof DLevelDBError) {
@@ -339,21 +407,26 @@ export function parseJsonBody<T>(body: Buffer | undefined): T {
 }
 
 export function collectScanEntries(results: ScanResult[]): { objects: KVEntry[]; anyTruncated: boolean } {
-  const objects: KVEntry[] = [];
+  const byKey = new Map<string, KVEntry>();
   let anyTruncated = false;
-  const seen = new Set<string>();
   for (const part of results) {
     if (part.truncated) {
       anyTruncated = true;
     }
     for (const obj of part.objects) {
-      if (seen.has(obj.key)) {
-        continue;
+      const prev = byKey.get(obj.key);
+      const objEpoch = obj.epoch ?? 0;
+      const prevEpoch = prev?.epoch ?? 0;
+      if (
+        !prev ||
+        objEpoch > prevEpoch ||
+        (objEpoch === prevEpoch && obj.mtimeMs > prev.mtimeMs)
+      ) {
+        byKey.set(obj.key, obj);
       }
-      seen.add(obj.key);
-      objects.push(obj);
     }
   }
+  const objects = [...byKey.values()];
   objects.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   return { objects, anyTruncated };
 }
