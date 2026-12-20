@@ -134,7 +134,9 @@ export class DLevelDB {
 
   /**
    * 条件写入：expect 是读到的版本记号，null 表示要求键不存在。
-   * 只在主节点上比较并写入；主节点不可达时拒绝，不走降级写，免得两边各自以为赢了。
+   * 平时在主节点上按键串行比较并写入。主节点不可达时，和普通写入一样由第一个存活的
+   * 偏好节点协调：先拿到存活节点多数的 failover 租约，再按它们里最新的版本比较。
+   * 网络分区时和普通写入一样可能两边各自成功，只防进程退出。
    */
   async putIf(key: string, value: Buffer, expect: string | null): Promise<void> {
     const prefs = this.prefs(key);
@@ -146,22 +148,90 @@ export class DLevelDB {
       await this.putIfAsPrimary(key, value, expect, prefs);
       return;
     }
-    await this.transport.proxyPutIf(primary.address, key, value, expect);
+    try {
+      await this.transport.proxyPutIf(primary.address, key, value, expect);
+    } catch (err) {
+      if (!this.primaryUnreachable(err)) {
+        throw err;
+      }
+      await this.putIfWhilePrimaryDown(key, value, expect, prefs);
+    }
   }
 
-  async putIfAsPrimary(key: string, value: Buffer, expect: string | null, prefs = this.prefs(key)): Promise<void> {
-    const primary = prefs[0];
-    if (!primary || !this.shardById.has(primary.id)) {
-      throw new DLevelDBError('NOT_PRIMARY', `this node is not primary for ${key}`);
+  async putIfWhilePrimaryDown(
+    key: string,
+    value: Buffer,
+    expect: string | null,
+    prefs = this.prefs(key),
+    forwarded = false,
+  ): Promise<void> {
+    const live: VnodeInfo[] = [];
+    for (const vnode of prefs) {
+      if (this.isLocal(vnode.address) || (await this.transport.ping(vnode.address))) {
+        live.push(vnode);
+      }
     }
-    const run = (this.putIfLocks.get(key) ?? Promise.resolve()).catch(() => undefined).then(async () => {
-      const current = await this.readValue(key, true);
-      const version = current ? versionOf(current) : null;
+    const w = this.writeQuorum();
+    if (live.length < w) {
+      throw new DLevelDBError('QUORUM_FAILED', `write quorum ${w} not met while primary is down (live=${live.length})`);
+    }
+    const coordinator = live[0];
+    if (!coordinator) {
+      throw new DLevelDBError('PRIMARY_UNAVAILABLE', 'no live replica');
+    }
+    if (!this.isLocal(coordinator.address)) {
+      if (forwarded) {
+        throw new DLevelDBError('NOT_PRIMARY', 'not the failover coordinator');
+      }
+      await this.transport.proxyFailoverPutIf(coordinator.address, key, value, expect);
+      return;
+    }
+    const owner = prefs[0]?.id;
+    if (!owner) {
+      throw new DLevelDBError('PRIMARY_UNAVAILABLE', 'empty preference list');
+    }
+    await this.serialPutIf(key, async () => {
+      await this.acquireFailoverLease(key, live);
+      const newest = await this.newestState(key, live);
+      const version = newest && !newest.deleted ? versionOf(newest) : null;
       if (version !== expect) {
         throw new DLevelDBError('PRECONDITION_FAILED', `version of ${key} is ${version ?? 'absent'}`);
       }
-      await this.putAsPrimary(key, value, prefs);
+      const mtimeMs = nextMtime(newest?.mtimeMs ?? 0);
+      const epoch = (newest?.epoch ?? 0) + 1;
+      const results = await Promise.allSettled(
+        live.map((vnode) => this.replicatePut(vnode.address, owner, key, value, mtimeMs, epoch)),
+      );
+      const acks = results.filter((result) => result.status === 'fulfilled').length;
+      if (acks < w) {
+        throw new DLevelDBError('QUORUM_FAILED', `write quorum ${w} not met while primary is down (acks=${acks})`);
+      }
     });
+  }
+
+  /** 本地和 peers 里最新的一条（含删除标记），比较版本用。 */
+  private async newestState(key: string, peers: VnodeInfo[]): Promise<KVValue | null> {
+    let best = await this.localAnyInspect(key);
+    const tried = new Set<string>([this.config.advertiseAddr]);
+    for (const vnode of peers) {
+      if (tried.has(vnode.address)) {
+        continue;
+      }
+      tried.add(vnode.address);
+      try {
+        const remote = await this.transport.proxyInspectAny(vnode.address, key);
+        if (remote && (!best || compareVersion(remote, best) > 0)) {
+          best = { ...remote, value: Buffer.alloc(0) };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return best;
+  }
+
+  private async serialPutIf(key: string, work: () => Promise<void>): Promise<void> {
+    const run = (this.putIfLocks.get(key) ?? Promise.resolve()).catch(() => undefined).then(work);
     this.putIfLocks.set(key, run);
     try {
       await run;
@@ -170,6 +240,22 @@ export class DLevelDB {
         this.putIfLocks.delete(key);
       }
     }
+  }
+
+  async putIfAsPrimary(key: string, value: Buffer, expect: string | null, prefs = this.prefs(key)): Promise<void> {
+    const primary = prefs[0];
+    if (!primary || !this.shardById.has(primary.id)) {
+      throw new DLevelDBError('NOT_PRIMARY', `this node is not primary for ${key}`);
+    }
+    // 主节点刚恢复时本地可能落后于它不在时的 failover 写入，按副本里最新的比较。
+    await this.serialPutIf(key, async () => {
+      const newest = await this.newestState(key, prefs);
+      const version = newest && !newest.deleted ? versionOf(newest) : null;
+      if (version !== expect) {
+        throw new DLevelDBError('PRECONDITION_FAILED', `version of ${key} is ${version ?? 'absent'}`);
+      }
+      await this.putAsPrimary(key, value, prefs);
+    });
   }
 
   async get(key: string): Promise<KVValue | null> {

@@ -1,6 +1,8 @@
 /**
  * 条件写入测试：三个进程组成环，N=3、W=2。
- * 不存在才写、按版本写、旧版本被拒；三台并发加一不丢更新；主节点挂掉时条件写入拒绝而不是降级。
+ * 不存在才写、按版本写、旧版本被拒；三台并发加一不丢更新；
+ * 主节点挂掉时由存活节点协调条件写入，旧版本照样被拒、并发加一照样不丢；
+ * 主节点回来后按副本里最新的版本比较，不拿自己落后的本地值拒绝。
  *
  *   npm run build
  *   npm run test:cas
@@ -70,10 +72,36 @@ async function runHarness() {
     const lookup = await (await fetch(`http://127.0.0.1:19021/_dleveldb/cluster/lookup?key=${encodeURIComponent(key)}`)).json();
     const primary = nodes.find((n) => n.nodeId === lookup.primary?.nodeId);
     const survivor = nodes.find((n) => n !== primary);
+    const others = nodes.filter((n) => n !== primary);
     await stopNode(children, primary.nodeId);
     const current = await get(survivor, key);
     const down = await putIf(survivor, key, '9', { version: current.version });
-    assert(down.status === 503, `conditional write must not fall back while the primary is down, got ${down.status}`);
+    assert(down.status === 200, `conditional write should fail over while the primary is down, got ${down.status} ${down.body}`);
+    const staleDown = await putIf(others[1], key, '10', { version: current.version });
+    assert(staleDown.status === 412, `old version must still be refused while the primary is down, got ${staleDown.status}`);
+    const absentDown = await putIf(others[1], key, '11', { absent: true });
+    assert(absentDown.status === 412, `absent write on an existing key must be refused, got ${absentDown.status}`);
+
+    // 挑一个主节点正好是挂掉那台的键，并发加一才会走协调路径。
+    let downCounter = '';
+    for (let i = 0; i < 500 && !downCounter; i += 1) {
+      const candidate = `member/$down-${i}`;
+      const found = await (await fetch(`http://127.0.0.1:${survivor.port}/_dleveldb/cluster/lookup?key=${encodeURIComponent(candidate)}`)).json();
+      if (found.primary?.nodeId === primary.nodeId) downCounter = candidate;
+    }
+    assert(downCounter, 'no key owned by the stopped primary');
+    const seeded = await putIf(survivor, downCounter, '0', { absent: true });
+    assert(seeded.status === 200, `absent write while the primary is down should pass, got ${seeded.status} ${seeded.body}`);
+    await Promise.all(Array.from({ length: 20 }, (_, i) => increment(others[i % 2], downCounter)));
+    const got = await get(others[0], downCounter);
+    assert(got.body === '20', `20 increments while the primary is down should give 20, got ${got.body}`);
+
+    children.splice(children.findIndex((c) => c.nodeId === primary.nodeId), 1, await startNode(primary));
+    await waitForRing(nodes, 3);
+    const latest = await get(survivor, key);
+    assert(latest.body === '9', `survivors should read the failover write, got ${latest.body}`);
+    const back = await putIf(primary, key, '12', { version: latest.version });
+    assert(back.status === 200, `returning primary should accept the newest version, got ${back.status} ${back.body}`);
 
     console.log('ok cas');
   } catch (err) {

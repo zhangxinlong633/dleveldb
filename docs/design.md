@@ -58,7 +58,8 @@ value          size bytes
 | POST | `/_dleveldb/flush` | 刷新本地分片 |
 | POST | `/_dleveldb/compact` | 压缩本地 LevelDB |
 | POST | `/_dleveldb/kv/put` | 客户端写入（可被转发到主副本） |
-| POST | `/_dleveldb/kv/put-if` | 条件写入。请求头 `x-dleveldb-if-match: <版本>` 要求当前版本相同，`x-dleveldb-if-none-match: *` 要求 key 不存在；不满足返回 412。只在主副本上执行，主副本不可达返回 503，不走 failover |
+| POST | `/_dleveldb/kv/put-if` | 条件写入。请求头 `x-dleveldb-if-match: <版本>` 要求当前版本相同，`x-dleveldb-if-none-match: *` 要求 key 不存在；不满足返回 412。平时在主副本上按 key 串行执行，和副本里最新的版本比较。主副本不可达时由偏好列表里第一个存活节点协调：拿到存活节点多数的 failover 租约后，按它们里最新的版本比较再写。网络分区时和普通 Put 一样可能两边都成功，只防进程退出 |
+| POST | `/_dleveldb/kv/failover-put-if` | 主副本不可达时转给协调节点的条件写入，key 已带命名空间。本机不是协调节点时返回 `NOT_PRIMARY` |
 | POST | `/_dleveldb/kv/failover-put` | 主副本不可达时，由偏好列表中的协调节点写入副本库。`forwarded=true` 且本机不是协调节点时返回 `NOT_PRIMARY` |
 | GET | `/_dleveldb/kv/get?key=` | 客户端读取 |
 | GET | `/_dleveldb/kv/head?key=` | 只取元数据 |

@@ -207,6 +207,17 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
       sendJson(res, 200, { ok: true });
       return true;
     }
+    if (pathname === '/kv/failover-put-if' && method === 'POST') {
+      const key = requestKey(req, url);
+      const expect = conditionOf(req);
+      if (!key || expect === undefined) {
+        sendJson(res, 400, { error: 'missing key or condition' });
+        return true;
+      }
+      await db.putIfWhilePrimaryDown(key, await readBody(req), expect, undefined, true);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
     if (pathname === '/kv/failover-put' && method === 'POST') {
       const key = scopeKey(requestNamespace(req), requestKey(req, url));
       if (!key) {

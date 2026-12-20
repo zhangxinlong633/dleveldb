@@ -150,6 +150,10 @@ export class HttpTransport implements ChordTransport {
     await this.sendBytes(address, '/_dleveldb/put-if', key, value, expect === null ? { 'x-dleveldb-if-none-match': '*' } : { 'x-dleveldb-if-match': expect });
   }
 
+  async proxyFailoverPutIf(address: string, key: string, value: Buffer, expect: string | null): Promise<void> {
+    await this.sendBytes(address, '/_dleveldb/kv/failover-put-if', key, value, expect === null ? { 'x-dleveldb-if-none-match': '*' } : { 'x-dleveldb-if-match': expect });
+  }
+
   async proxyFailoverPut(address: string, key: string, value: Buffer): Promise<void> {
     await this.sendBytes(address, '/_dleveldb/kv/failover-put', key, value);
   }
