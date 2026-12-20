@@ -178,6 +178,16 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
       sendJson(res, 200, { vnodes: db.ring.sortedKnown() });
       return true;
     }
+    if (pathname === '/chord/leave' && method === 'POST') {
+      const body = parseJsonBody<{ nodeId?: string }>(await readBody(req));
+      const nodeId = body.nodeId?.trim() ?? '';
+      if (!nodeId) {
+        sendJson(res, 400, { error: 'missing nodeId' });
+        return true;
+      }
+      sendJson(res, 200, { dropped: db.ring.dropNode(nodeId) });
+      return true;
+    }
     if (pathname === '/kv/put' && method === 'POST') {
       const key = scopeKey(requestNamespace(req), requestKey(req, url));
       if (!key) {

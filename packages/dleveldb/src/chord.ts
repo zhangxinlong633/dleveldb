@@ -165,6 +165,19 @@ export class ChordRing {
     }
   }
 
+  /** 节点离开：从环上拿掉，不再占着位置。本机自己的 vnode 不动。 */
+  dropNode(nodeId: string): number {
+    let dropped = 0;
+    for (const [id, vnode] of [...this.known]) {
+      if (vnode.nodeId !== nodeId || this.local.has(id)) continue;
+      this.known.delete(id);
+      this.down.delete(id);
+      dropped += 1;
+    }
+    if (dropped > 0) this.refreshLocalFromKnown();
+    return dropped;
+  }
+
   isDown(vnodeId: string): boolean {
     return this.down.has(vnodeId);
   }
@@ -200,6 +213,15 @@ export class ChordRing {
   physicalAddresses(): string[] {
     const addrs = new Set<string>();
     for (const vnode of this.known.values()) {
+      addrs.add(vnode.address);
+    }
+    return [...addrs];
+  }
+
+  /** 还活着的物理地址。停掉或已离开的机器不算，健康检查不再因此报集群不完整。 */
+  livePhysicalAddresses(): string[] {
+    const addrs = new Set<string>();
+    for (const vnode of this.sortedLive()) {
       addrs.add(vnode.address);
     }
     return [...addrs];
