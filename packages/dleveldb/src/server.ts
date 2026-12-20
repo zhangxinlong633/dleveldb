@@ -1,4 +1,6 @@
 import http from 'node:http';
+import https from 'node:https';
+import { serverOptions } from './tls.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { DLevelDB, versionOf } from './kv.js';
 import { decodeKeyHeader, getHeader, parseJsonBody } from './rpc.js';
@@ -528,7 +530,7 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
 }
 
 export function createDLevelDBServer(db: DLevelDB): http.Server {
-  return http.createServer((req, res) => {
+  const handler = (req: IncomingMessage, res: ServerResponse) => {
     void dispatchRpc(db, req, res)
       .then((handled) => {
         if (!handled) {
@@ -541,7 +543,8 @@ export function createDLevelDBServer(db: DLevelDB): http.Server {
           sendError(res, err);
         }
       });
-  });
+  };
+  return db.config.tls ? https.createServer(serverOptions(db.config.tls), handler) : http.createServer(handler);
 }
 
 export async function listenDLevelDB(db: DLevelDB, address = db.config.advertiseAddr): Promise<http.Server> {

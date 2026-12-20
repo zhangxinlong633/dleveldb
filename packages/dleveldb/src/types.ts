@@ -74,6 +74,8 @@ export interface DLevelDBConfig {
   fsyncOnFlush?: boolean;
   stabilizeIntervalMs: number;
   rpcTimeoutMs: number;
+  /** 配了就走双向 TLS（DLEVELDB_TLS_CERT / _KEY / _CA）。 */
+  tls?: import('./tls.js').TlsMaterial;
 }
 
 export type DLevelDBErrorCode =

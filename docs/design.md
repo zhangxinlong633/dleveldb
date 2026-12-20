@@ -45,6 +45,18 @@ value          size bytes
 - 读取顺序：本机所有 shard → 本机所有已发现的 replica 目录 → 其他节点的 `get-any` / `head-any`。
 - `repairOnJoin` 在加入环之后以及每个稳定周期运行。本机负责的 key 会从其他存活节点的主分片和副本里按较新的 `mtime` 补齐。
 
+## 双向 TLS
+
+`DLEVELDB_TLS_CERT`、`DLEVELDB_TLS_KEY`、`DLEVELDB_TLS_CA` 是三个 PEM 文件的路径，要么都配，要么都不配，只配一部分时进程启动失败。都配了以后：
+
+- HTTP 口换成 HTTPS，要求客户端出示证书，并且只认 `DLEVELDB_TLS_CA` 签发的证书（`requestCert` + `rejectUnauthorized`，最低 TLS 1.2）。明文请求和不带证书的请求在握手时就断开。
+- 节点之间的 Chord、复制、转发和 failover 请求都走 `https://`，带上本机证书。
+- s3dfs 里的 link 传输（长连接帧协议）也换成 `tls.connect` / `tls.createServer`，校验规则相同。
+- 证书谁来签、多久换由部署方决定。dleveldb 只读文件，不签证、不轮换；换证书要重启进程。
+- 所有节点要一起开或一起关，混开的集群里明文节点和加密节点互相连不上。
+
+`scripts/test-tls.mjs` 用 openssl 生成 P-256 证书起两个节点，检查加密节点之间能写能读，明文请求和不带证书的请求都被拒绝。
+
 ## HTTP RPC
 
 规范前缀是 `/_dleveldb/`。同时也接受 `/_s3dfs/` 以及旧的 `/_s3dfs/dleveldb/`。请求头以 `x-dleveldb-*` 为准，并接受 `x-s3dfs-*` 作为别名。

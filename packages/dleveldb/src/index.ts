@@ -22,6 +22,7 @@ export { effectiveReplicas, effectiveWriteQuorum, loadConfig, majority, parsePee
 export { dispatchRpc, createDLevelDBServer, listenDLevelDB, rpcSuffix } from './server.js';
 export type { BufferedRequest } from './server.js';
 export { HttpTransport } from './rpc.js';
+export { loadTls, serverOptions, type TlsMaterial } from './tls.js';
 export { legacyLayoutExists, shouldUseLegacyLayout, shardDataDir, replicaDataDir } from './shards.js';
 export {
   compareVersion,

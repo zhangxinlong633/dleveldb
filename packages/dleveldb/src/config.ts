@@ -1,3 +1,4 @@
+import { loadTls } from './tls.js';
 import type { DLevelDBConfig } from './types.js';
 
 export function majority(n: number): number {
@@ -106,5 +107,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, overrides: Part
     stabilizeIntervalMs:
       overrides.stabilizeIntervalMs ?? (Number(envFirst(env, 'DLEVELDB_STABILIZE_INTERVAL_MS', 'S3DFS_STABILIZE_INTERVAL_MS') ?? 500) || 500),
     rpcTimeoutMs: overrides.rpcTimeoutMs ?? (Number(envFirst(env, 'DLEVELDB_RPC_TIMEOUT_MS', 'S3DFS_RPC_TIMEOUT_MS') ?? 10000) || 10000),
+    tls: overrides.tls ?? loadTls(env),
   };
 }

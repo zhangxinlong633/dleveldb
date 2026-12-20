@@ -36,7 +36,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "dev": "tsc -p tsconfig.json --watch",
     "start": "bun src/cli.ts",
-    "test": "bun scripts/test-tombstone.mjs && bun scripts/test-epoch.mjs && bun scripts/test-quorum-gc.mjs && bun scripts/test-lease-repair.mjs && bun scripts/test-chord.mjs && bun scripts/test-shards.mjs && bun scripts/test-replicas.mjs && bun scripts/test-cas.mjs",
+    "test": "bun scripts/test-tombstone.mjs && bun scripts/test-epoch.mjs && bun scripts/test-quorum-gc.mjs && bun scripts/test-lease-repair.mjs && bun scripts/test-chord.mjs && bun scripts/test-shards.mjs && bun scripts/test-replicas.mjs && bun scripts/test-cas.mjs && bun scripts/test-tls.mjs",
     "test:lease": "bun scripts/test-lease-repair.mjs",
     "test:quorum": "bun scripts/test-quorum-gc.mjs",
     "test:tombstone": "bun scripts/test-tombstone.mjs",

@@ -1,5 +1,6 @@
 import type { ChordTransport, KVEntry, KVValue, ScanOptions, ScanResult, VnodeInfo } from './types.js';
 import { DLevelDBError } from './types.js';
+import type { TlsMaterial } from './tls.js';
 
 function encodeKey(key: string): string {
   return encodeURIComponent(key);
@@ -34,14 +35,20 @@ export class HttpTransport implements ChordTransport {
   constructor(
     readonly localAddress: string,
     readonly timeoutMs: number,
+    private readonly tls?: TlsMaterial,
   ) {}
+
+  /** 开了 TLS 时走 https 并带上本机证书（Bun 的 fetch 支持 tls 选项）。 */
+  private send(url: string, init: RequestInit): Promise<Response> {
+    return fetch(url, this.tls ? ({ ...init, tls: { cert: this.tls.cert, key: this.tls.key, ca: this.tls.ca } } as RequestInit) : init);
+  }
 
   isLocal(address: string): boolean {
     return address === this.localAddress;
   }
 
   url(address: string, path: string, query?: Record<string, string | undefined>): string {
-    const u = new URL(path, `http://${address}`);
+    const u = new URL(path, `${this.tls ? 'https' : 'http'}://${address}`);
     if (query) {
       for (const [k, v] of Object.entries(query)) {
         if (v !== undefined) {
@@ -61,7 +68,7 @@ export class HttpTransport implements ChordTransport {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? this.timeoutMs);
     try {
-      const res = await fetch(this.url(address, path, opts.query), {
+      const res = await this.send(this.url(address, path, opts.query), {
         method,
         headers: opts.body === undefined ? undefined : { 'content-type': 'application/json' },
         body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
@@ -261,7 +268,7 @@ export class HttpTransport implements ChordTransport {
       query.vnode = vnodeId;
     }
     try {
-      const res = await fetch(this.url(address, path, query), {
+      const res = await this.send(this.url(address, path, query), {
         method: 'GET',
         signal: ac.signal,
       });
@@ -317,7 +324,7 @@ export class HttpTransport implements ChordTransport {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), Math.max(this.timeoutMs, 60_000));
     try {
-      const res = await fetch(this.url(address, path), {
+      const res = await this.send(this.url(address, path), {
         method: 'POST',
         headers: {
           'content-type': 'application/octet-stream',
@@ -359,7 +366,7 @@ export class HttpTransport implements ChordTransport {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), Math.max(this.timeoutMs, 60_000));
     try {
-      const res = await fetch(this.url(address, path, { key, vnode: vnodeId }), { method: 'GET', signal: ac.signal });
+      const res = await this.send(this.url(address, path, { key, vnode: vnodeId }), { method: 'GET', signal: ac.signal });
       if (res.status === 404) {
         return null;
       }
