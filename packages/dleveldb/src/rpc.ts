@@ -146,6 +146,10 @@ export class HttpTransport implements ChordTransport {
     await this.sendBytes(address, '/_dleveldb/put', key, value);
   }
 
+  async proxyPutIf(address: string, key: string, value: Buffer, expect: string | null): Promise<void> {
+    await this.sendBytes(address, '/_dleveldb/put-if', key, value, expect === null ? { 'x-dleveldb-if-none-match': '*' } : { 'x-dleveldb-if-match': expect });
+  }
+
   async proxyFailoverPut(address: string, key: string, value: Buffer): Promise<void> {
     await this.sendBytes(address, '/_dleveldb/kv/failover-put', key, value);
   }
@@ -324,6 +328,9 @@ export class HttpTransport implements ChordTransport {
         const msg = await readError(res);
         if (res.status === 503) {
           throw new DLevelDBError('QUORUM_FAILED', msg);
+        }
+        if (res.status === 412) {
+          throw new DLevelDBError('PRECONDITION_FAILED', msg);
         }
         if (res.status === 409) {
           const stale = /stale/i.test(msg) || /epoch/i.test(msg);

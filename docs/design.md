@@ -58,6 +58,7 @@ value          size bytes
 | POST | `/_dleveldb/flush` | 刷新本地分片 |
 | POST | `/_dleveldb/compact` | 压缩本地 LevelDB |
 | POST | `/_dleveldb/kv/put` | 客户端写入（可被转发到主副本） |
+| POST | `/_dleveldb/kv/put-if` | 条件写入。请求头 `x-dleveldb-if-match: <版本>` 要求当前版本相同，`x-dleveldb-if-none-match: *` 要求 key 不存在；不满足返回 412。只在主副本上执行，主副本不可达返回 503，不走 failover |
 | POST | `/_dleveldb/kv/failover-put` | 主副本不可达时，由偏好列表中的协调节点写入副本库。`forwarded=true` 且本机不是协调节点时返回 `NOT_PRIMARY` |
 | GET | `/_dleveldb/kv/get?key=` | 客户端读取 |
 | GET | `/_dleveldb/kv/head?key=` | 只取元数据 |
@@ -65,9 +66,10 @@ value          size bytes
 | POST | `/_dleveldb/kv/scan` | 前缀扫描（集群归并） |
 | GET/POST | `/_dleveldb/chord/*` | Chord：ping、find_successor、notify、predecessor、successor_list、announce（部分是 GET） |
 | POST | `/_dleveldb/put` | 仅当本机是主副本时写入 |
+| POST | `/_dleveldb/put-if` | 仅当本机是主副本时做条件写入（按 key 串行） |
 | POST | `/_dleveldb/replicate` | 跟随者接收复制 |
 | POST | `/_dleveldb/replicate-delete` | 跟随者接收删除 |
 | GET | `/_dleveldb/get-any?key=` | 在本机任意 shard / replica 中查找 |
 | GET | `/_dleveldb/head-any?key=` | 同上，只取元数据 |
 
-写入的 key 放在请求头 `x-dleveldb-key`（URL 编码）里，body 是原始字节。`Get` 成功时，响应头带 `x-dleveldb-size`、`x-dleveldb-crc`、`x-dleveldb-mtime`。
+写入的 key 放在请求头 `x-dleveldb-key`（URL 编码）里，body 是原始字节。`Get` 成功时，响应头带 `x-dleveldb-size`、`x-dleveldb-crc`、`x-dleveldb-mtime`，以及给条件写入用的 `x-dleveldb-version`（`<mtime>.<crc>`）。

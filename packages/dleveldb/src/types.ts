@@ -82,7 +82,8 @@ export type DLevelDBErrorCode =
   | 'TIMEOUT'
   | 'BAD_REQUEST'
   | 'NOT_PRIMARY'
-  | 'STALE_EPOCH';
+  | 'STALE_EPOCH'
+  | 'PRECONDITION_FAILED';
 
 export class DLevelDBError extends Error {
   readonly code: DLevelDBErrorCode;

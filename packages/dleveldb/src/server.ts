@@ -1,6 +1,6 @@
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { DLevelDB } from './kv.js';
+import { DLevelDB, versionOf } from './kv.js';
 import { decodeKeyHeader, getHeader, parseJsonBody } from './rpc.js';
 import { DLevelDBError, type ScanOptions, type VnodeInfo } from './types.js';
 import { namespaceName, scopeKey, unscopeKey } from './namespace.js';
@@ -33,6 +33,8 @@ function sendError(res: ServerResponse, err: unknown): void {
     const status =
       err.code === 'NOT_PRIMARY' || err.code === 'STALE_EPOCH'
         ? 409
+        : err.code === 'PRECONDITION_FAILED'
+          ? 412
         : err.code === 'QUORUM_FAILED' || err.code === 'PRIMARY_UNAVAILABLE'
           ? 503
           : err.code === 'TIMEOUT'
@@ -53,6 +55,7 @@ function metaHeaders(
   res.setHeader('x-dleveldb-crc', String(meta.crc));
   res.setHeader('x-dleveldb-mtime', String(meta.mtimeMs));
   res.setHeader('x-dleveldb-epoch', String(meta.epoch ?? 0));
+  res.setHeader('x-dleveldb-version', versionOf(meta));
   if (meta.deleted) {
     res.setHeader('x-dleveldb-deleted', '1');
   }
@@ -72,6 +75,15 @@ function requestKey(req: BufferedRequest, url: URL): string {
     url.searchParams.get('key') ||
     ''
   );
+}
+
+/** null 表示要求键不存在；undefined 表示没带条件。 */
+function conditionOf(req: BufferedRequest): string | null | undefined {
+  const match = getHeader(req.headers, 'x-dleveldb-if-match');
+  if (match) {
+    return match;
+  }
+  return getHeader(req.headers, 'x-dleveldb-if-none-match') === '*' ? null : undefined;
 }
 
 function requestNamespace(req: BufferedRequest): string {
@@ -172,6 +184,26 @@ export async function dispatchRpc(db: DLevelDB, req: BufferedRequest, res: Serve
       }
       const value = await readBody(req);
       await db.put(key, value);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+    if ((pathname === '/kv/put-if' || pathname === '/put-if') && method === 'POST') {
+      const key = pathname === '/put-if' ? requestKey(req, url) : scopeKey(requestNamespace(req), requestKey(req, url));
+      if (!key) {
+        sendJson(res, 400, { error: 'missing x-dleveldb-key' });
+        return true;
+      }
+      const expect = conditionOf(req);
+      if (expect === undefined) {
+        sendJson(res, 400, { error: 'need x-dleveldb-if-match or x-dleveldb-if-none-match: *' });
+        return true;
+      }
+      const value = await readBody(req);
+      if (pathname === '/put-if') {
+        await db.putIfAsPrimary(key, value, expect);
+      } else {
+        await db.putIf(key, value, expect);
+      }
       sendJson(res, 200, { ok: true });
       return true;
     }

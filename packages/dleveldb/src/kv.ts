@@ -30,6 +30,11 @@ import { DLevelDBError } from './types.js';
 const REPAIR_NOTE =
   '节点加入和周期稳定之后，会把本机负责的 key 从其他存活节点的主分片和副本里按较新的 mtime 补齐。主节点不可达时，偏好列表里第一个还活着的节点按写法定人数把数据写入副本。';
 
+/** 版本记号：写入时间和校验和。每次写入的时间单调递增，所以记号不会重复。 */
+export function versionOf(meta: { mtimeMs: number; crc: number }): string {
+  return `${meta.mtimeMs}.${meta.crc}`;
+}
+
 export class DLevelDB {
   readonly config: DLevelDBConfig;
   readonly ring: ChordRing;
@@ -41,6 +46,7 @@ export class DLevelDB {
   private stabilizeTimer: ReturnType<typeof setInterval> | undefined;
   private lastTombstoneGcMs = 0;
   private readonly leases = new LeaseTable();
+  private readonly putIfLocks = new Map<string, Promise<void>>();
   private joining = false;
   private closed = false;
 
@@ -123,6 +129,46 @@ export class DLevelDB {
         throw err;
       }
       await this.putWhilePrimaryDown(key, value, prefs);
+    }
+  }
+
+  /**
+   * 条件写入：expect 是读到的版本记号，null 表示要求键不存在。
+   * 只在主节点上比较并写入；主节点不可达时拒绝，不走降级写，免得两边各自以为赢了。
+   */
+  async putIf(key: string, value: Buffer, expect: string | null): Promise<void> {
+    const prefs = this.prefs(key);
+    const primary = prefs[0];
+    if (!primary) {
+      throw new DLevelDBError('PRIMARY_UNAVAILABLE', 'empty preference list');
+    }
+    if (this.isLocal(primary.address)) {
+      await this.putIfAsPrimary(key, value, expect, prefs);
+      return;
+    }
+    await this.transport.proxyPutIf(primary.address, key, value, expect);
+  }
+
+  async putIfAsPrimary(key: string, value: Buffer, expect: string | null, prefs = this.prefs(key)): Promise<void> {
+    const primary = prefs[0];
+    if (!primary || !this.shardById.has(primary.id)) {
+      throw new DLevelDBError('NOT_PRIMARY', `this node is not primary for ${key}`);
+    }
+    const run = (this.putIfLocks.get(key) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+      const current = await this.readValue(key, true);
+      const version = current ? versionOf(current) : null;
+      if (version !== expect) {
+        throw new DLevelDBError('PRECONDITION_FAILED', `version of ${key} is ${version ?? 'absent'}`);
+      }
+      await this.putAsPrimary(key, value, prefs);
+    });
+    this.putIfLocks.set(key, run);
+    try {
+      await run;
+    } finally {
+      if (this.putIfLocks.get(key) === run) {
+        this.putIfLocks.delete(key);
+      }
     }
   }
 
@@ -613,7 +659,7 @@ export class DLevelDB {
     if (!winner?.record) {
       return null;
     }
-    void this.repairStaleReplicas(key, winner.record, samples);
+    void this.repairStaleReplicas(key, winner, samples);
     if (headOnly) {
       return { ...winner.record, value: Buffer.alloc(0) };
     }
@@ -633,12 +679,31 @@ export class DLevelDB {
    */
   private async repairStaleReplicas(
     key: string,
-    newest: KVValue,
+    winner: QuorumSample,
     samples: QuorumSample[],
   ): Promise<void> {
+    let newest = winner.record;
+    if (!newest) {
+      return;
+    }
     const targets = planReadRepair(newest, samples);
     if (targets.length === 0) {
       return;
+    }
+    // 远端样本只带元数据，值被清空；推空值出去会把副本写坏。
+    if (!newest.deleted && newest.value.length !== newest.size) {
+      if (!winner.address || this.isLocal(winner.address)) {
+        return;
+      }
+      try {
+        const full = await this.transport.proxyGetAny(winner.address, key);
+        if (!full || compareVersion(full, newest) !== 0 || full.crc !== newest.crc) {
+          return;
+        }
+        newest = full;
+      } catch {
+        return;
+      }
     }
     const owner = this.prefs(key)[0]?.id;
     if (!owner) {
