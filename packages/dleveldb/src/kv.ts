@@ -44,6 +44,7 @@ export class DLevelDB {
   private readonly replicas: ReplicaStoreSet;
   readonly usesLegacyLayout: boolean;
   private stabilizeTimer: ReturnType<typeof setInterval> | undefined;
+  private repairTimer: ReturnType<typeof setInterval> | undefined;
   private lastTombstoneGcMs = 0;
   private readonly leases = new LeaseTable();
   private readonly putIfLocks = new Map<string, Promise<void>>();
@@ -91,11 +92,17 @@ export class DLevelDB {
     }
     db.stabilizeTimer = setInterval(() => {
       void db.ring.stabilize();
-      void db.repairOnJoin();
       void db.maybeGcTombstones();
       db.leases.sweep();
     }, config.stabilizeIntervalMs);
     db.stabilizeTimer.unref();
+    // 副本修复与 500ms 稳定心跳解耦：平时每 10 秒跑一轮（测试传入小 stabilizeIntervalMs 时按比例缩小），
+    // 避免空闲集群每秒全表扫副本吃掉 50%+ CPU。
+    const repairEvery = Math.min(15_000, Math.max(500, config.stabilizeIntervalMs * 20));
+    db.repairTimer = setInterval(() => {
+      void db.repairOnJoin();
+    }, repairEvery);
+    db.repairTimer.unref();
     return db;
   }
 
@@ -104,6 +111,10 @@ export class DLevelDB {
     if (this.stabilizeTimer) {
       clearInterval(this.stabilizeTimer);
       this.stabilizeTimer = undefined;
+    }
+    if (this.repairTimer) {
+      clearInterval(this.repairTimer);
+      this.repairTimer = undefined;
     }
     for (const shard of this.shards) {
       await shard.store.flush();

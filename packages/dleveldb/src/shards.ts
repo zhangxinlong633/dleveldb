@@ -56,6 +56,7 @@ export async function openLocalShards(opts: {
 export class ReplicaStoreSet {
   private readonly stores = new Map<string, LevelStore>();
   private readonly opening = new Map<string, Promise<LevelStore>>();
+  private discoveredAt = 0;
 
   constructor(
     private readonly dataDir: string,
@@ -103,7 +104,12 @@ export class ReplicaStoreSet {
     return [...this.stores.keys()];
   }
 
-  async discover(): Promise<void> {
+  async discover(force = false): Promise<void> {
+    const now = Date.now();
+    if (!force && this.discoveredAt > 0 && now - this.discoveredAt < 30_000) {
+      return;
+    }
+    this.discoveredAt = now;
     const root = path.join(this.dataDir, 'replicas');
     if (!fs.existsSync(root)) {
       return;
